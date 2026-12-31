@@ -38,7 +38,23 @@ def normalize(link, current=True):
     return None
 
 
-def options(quality):
+LOGINS = ('不使用登录', 'Chrome', 'Edge', 'Firefox', 'cookies.txt 文件')
+LANGS = {'中文优先': ['zh-Hans', 'zh', 'zh-CN'], '英文': ['en'], '全部': ['all']}
+LOGIN_TIP = ('请选择已登录 YouTube 的浏览器或导入 cookies.txt。'
+             'Chrome 运行时 cookies 可能被占用，请关闭 Chrome 或改用 Edge、Firefox 或 cookies.txt。')
+
+
+def options(quality, language=None):
+    opts = media_options(quality)
+    if language:
+        opts.update(writesubtitles=True, writeautomaticsub=True,
+                    subtitleslangs=LANGS[language], subtitlesformat='srt/best')
+        opts.setdefault('postprocessors', []).insert(0, dict(
+            key='FFmpegSubtitlesConvertor', format='srt', when='before_dl'))
+    return opts
+
+
+def media_options(quality):
     if quality == QUALITIES[-1]:
         return dict(format='bestaudio/best', postprocessors=[
             dict(key='FFmpegExtractAudio', preferredcodec='mp3', preferredquality='192')])
@@ -49,7 +65,7 @@ def options(quality):
 def friendly(error):
     msg = str(error).lower()
     for words, tip in [
-        (('sign in', 'login', 'private', 'age-restricted', 'members', 'bot'), '需要登录、权限或人机验证，请换用可公开访问的视频。'),
+        (('sign in', 'login', 'private', 'age-restricted', 'members', 'bot', 'cookie'), LOGIN_TIP),
         (('ffmpeg', 'ffprobe'), '音视频处理失败，请检查 FFmpeg 和磁盘空间。'),
         (('permission', 'space left', 'access is denied'), '请检查保存目录的写入权限和剩余空间。'),
         (('format', 'javascript'), '没有匹配的格式，请尝试最高画质或更新程序。'),
@@ -60,22 +76,28 @@ def friendly(error):
     return '处理失败，请检查链接、网络和保存目录，或更新程序。'
 
 
-def settings():
+def settings(login=LOGINS[0], cookiefile=None):
     opts = dict(quiet=True, no_warnings=True, socket_timeout=15, retries=2,
                 js_runtimes={'node': {}})
+    if login == LOGINS[-1]:
+        if not cookiefile or not Path(cookiefile).is_file():
+            raise ValueError('Missing cookies.txt')
+        opts['cookiefile'] = cookiefile
+    elif login in LOGINS[1:-1]:
+        opts['cookiesfrombrowser'] = (login.lower(),)
     if getattr(sys, 'frozen', False):
         opts.update(ffmpeg_location=sys._MEIPASS,
                     js_runtimes={'node': {'path': str(Path(sys._MEIPASS) / 'node.exe')}})
     return opts
 
 
-def inspect_video(url):
+def inspect_video(url, login=LOGINS[0], cookiefile=None):
     from yt_dlp import YoutubeDL
-    with YoutubeDL(settings()) as ydl:
+    with YoutubeDL(settings(login, cookiefile)) as ydl:
         return ydl.extract_info(url, download=False)
 
 
-def worker(url, folder, quality, send):
+def worker(url, folder, quality, send, login=LOGINS[0], cookiefile=None, language=None):
     import time
     from yt_dlp import YoutubeDL
     last = 0
@@ -97,16 +119,16 @@ def worker(url, folder, quality, send):
     try:
         if folder is None:
             if '/playlist?' in url:
-                with YoutubeDL(dict(settings(), extract_flat=True, lazy_playlist=True)) as ydl:
+                with YoutubeDL(dict(settings(login, cookiefile), extract_flat=True, lazy_playlist=True)) as ydl:
                     for entry in ydl.extract_info(url, download=False)['entries']:
                         if entry:
                             send(('entry', entry['id'], entry.get('title')))
             else:
-                info = inspect_video(url)
+                info = inspect_video(url, login, cookiefile)
                 send(('meta', info['title'], info.get('duration_string'), info.get('thumbnail')))
         else:
             os.makedirs(folder, exist_ok=True)
-            with YoutubeDL(dict(settings(), **options(quality), windowsfilenames=True,
+            with YoutubeDL(dict(settings(login, cookiefile), **options(quality, language), windowsfilenames=True,
                                 paths={'home': folder}, progress_hooks=[progress],
                                 outtmpl='%(title).120s [%(id)s] - ' + quality + '.%(ext)s')) as ydl:
                 if ydl.download([url]):

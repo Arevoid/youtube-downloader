@@ -1,4 +1,5 @@
 import io
+import json
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -12,6 +13,19 @@ from urllib.request import urlopen
 import core
 
 CONFIG = Path(os.getenv('APPDATA', Path.home())) / 'YTDownloader' / 'folder.txt'
+
+
+PREFS = CONFIG.with_name('preferences.json')
+
+
+def load_preferences():
+    try:
+        data = json.loads(PREFS.read_text(encoding='utf8'))
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
 
 
 def default_folder():
@@ -45,7 +59,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title('YouTube 下载助手')
-        self.geometry('900x640')
+        self.geometry('900x690')
         self.minsize(740, 520)
         self.columnconfigure(0, weight=1)
         self.rowconfigure(3, weight=1)
@@ -83,8 +97,30 @@ class App(tk.Tk):
         self.choose = ttk.Button(path, text='保存到…', command=self.select_folder)
         self.choose.pack(side='left')
         ttk.Button(path, text='打开文件夹', command=self.open_folder).pack(side='left')
+        prefs = load_preferences()
+        extra = ttk.Frame(self)
+        extra.grid(row=5, **pad)
+        ttk.Label(extra, text='登录状态').pack(side='left')
+        self.login = ttk.Combobox(extra, values=core.LOGINS, width=18, state='readonly')
+        self.cookiefile = prefs.get('cookiefile', '')
+        self.source = prefs.get('login')
+        if self.source not in core.LOGINS or not isinstance(self.cookiefile, str):
+            self.source, self.cookiefile = core.LOGINS[0], ''
+        self.login.set(self.source)
+        self.login.pack(side='left', padx=6)
+        self.login.bind('<<ComboboxSelected>>', self.select_login)
+        self.cc = tk.BooleanVar(value=prefs.get('cc') is True)
+        self.cc_check = ttk.Checkbutton(extra, text='同时下载 CC 字幕', variable=self.cc,
+                                        command=self.save_preferences)
+        self.cc_check.pack(side='left', padx=12)
+        ttk.Label(extra, text='字幕语言').pack(side='left')
+        self.language = ttk.Combobox(extra, values=list(core.LANGS), width=10, state='readonly')
+        lang = prefs.get('language')
+        self.language.set(lang if lang in list(core.LANGS) else '中文优先')
+        self.language.pack(side='left', padx=6)
+        self.language.bind('<<ComboboxSelected>>', self.save_preferences)
         actions = ttk.Frame(self)
-        actions.grid(row=5, **pad)
+        actions.grid(row=6, **pad)
         self.combo = ttk.Combobox(actions, values=core.QUALITIES, textvariable=self.quality, state='readonly')
         self.combo.pack(side='left')
         self.start = ttk.Button(actions, text='下载列表', command=self.download, state='disabled')
@@ -92,10 +128,32 @@ class App(tk.Tk):
         self.cancel = ttk.Button(actions, text='取消全部', command=self.stop, state='disabled')
         self.cancel.pack(side='right', padx=6)
         self.progress = ttk.Progressbar(self)
-        self.progress.grid(row=6, **pad)
-        ttk.Label(self, textvariable=self.status).grid(row=7, **pad)
+        self.progress.grid(row=7, **pad)
+        ttk.Label(self, textvariable=self.status, wraplength=690).grid(row=8, **pad)
         self.protocol('WM_DELETE_WINDOW', self.close)
         self.after(100, self.paint)
+
+    def select_login(self, event):
+        if self.login.get() == core.LOGINS[-1]:
+            path = filedialog.askopenfilename(title='选择 cookies.txt',
+                                              filetypes=[('Cookies', '*.txt'), ('所有文件', '*')])
+            if not path:
+                self.login.set(self.source)
+                return
+            self.cookiefile = path
+        else:
+            self.cookiefile = ''
+        self.source = self.login.get()
+        self.save_preferences()
+
+    def save_preferences(self, event=None):
+        data = dict(login=self.source, cookiefile=self.cookiefile,
+                    cc=self.cc.get(), language=self.language.get())
+        try:
+            PREFS.parent.mkdir(parents=True, exist_ok=True)
+            PREFS.write_text(json.dumps(data, ensure_ascii=False), encoding='utf8')
+        except OSError:
+            messagebox.showwarning('提示', '无法记住登录和字幕设置，本次仍可使用。')
 
     def select_folder(self):
         folder = filedialog.askdirectory(initialdir=self.folder.get())
@@ -147,9 +205,11 @@ class App(tk.Tk):
     def run(self, folder):
         self.busy = True
         self.cancelled = False
+        self.login_error = False
         self.target = folder
         self.success = self.failed = 0
-        for widget in (self.parse, self.start, self.choose, self.combo, self.check, self.links):
+        for widget in (self.parse, self.start, self.choose, self.combo, self.login, self.language, self.cc_check,
+                       self.check, self.links):
             widget.configure(state='disabled')
         self.cancel.configure(state='normal')
         self.advance()
@@ -162,12 +222,15 @@ class App(tk.Tk):
             if self.closing:
                 self.destroy()
                 return
-            for widget in (self.parse, self.choose, self.check, self.links):
+            for widget in (self.parse, self.choose, self.cc_check, self.check, self.links):
                 widget.configure(state='normal')
-            self.combo.configure(state='readonly')
+            for widget in (self.combo, self.login, self.language):
+                widget.configure(state='readonly')
             self.start.configure(state='normal' if self.ready else 'disabled')
             self.cancel.configure(state='disabled')
             summary = f'下载成功 {self.success} 项，失败 {self.failed} 项' if self.target else f'解析到 {len(self.ready)} 个可下载视频'
+            if self.login_error:
+                summary += '\n' + core.LOGIN_TIP
             self.status.set(('已取消 · ' if self.cancelled else '') + summary)
             if self.target and not self.cancelled:
                 if messagebox.askyesno('任务结束', summary + '\n打开保存文件夹？'):
@@ -179,7 +242,8 @@ class App(tk.Tk):
         self.progress['value'] = 0
         self.status.set(self.tree.set(self.row, 'title'))
         self.receiver, sender = mp.Pipe(False)
-        self.proc = mp.Process(target=core.worker, args=(self.url, self.target, self.quality.get(), sender.send))
+        self.proc = mp.Process(target=core.worker, args=(self.url, self.target, self.quality.get(), sender.send,
+                          self.source, self.cookiefile, self.language.get() if self.cc.get() else None))
         self.proc.start()
         sender.close()
         self.after(80, self.poll)
@@ -201,6 +265,7 @@ class App(tk.Tk):
                 elif event in ('error', 'done'):
                     if event == 'error':
                         state = data[0]
+                        self.login_error |= state == core.LOGIN_TIP
                         self.failed += 1
                     elif self.target:
                         state = '已完成'
